@@ -66,3 +66,40 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+
+
+# Build directories
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+
+# Compiled files
+*.o
+*.a
+*.so
+*.out
+
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+credentials.json
+service-account*.json
+
+# Local certificates
+certs/
+
+# Editor and temporary files
+.vscode/
+*.swp
+*.tmp
+
+# Logs
+*.log
+logs/
