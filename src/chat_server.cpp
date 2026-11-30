@@ -1,695 +1,321 @@
-
 #include "chat_server.h"
-
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
-#include <ctime>
+#include <fcntl.h>
 #include <iostream>
-#include <mutex>
-#include <netinet/in.h>
 #include <poll.h>
-#include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
+#include <stdexcept>
 
-// Constructor
-ChatServer::ChatServer(int port_number, size_t workers)
-    : port(port_number), worker_pool(workers) {
+namespace {
+volatile std::sig_atomic_t interrupted = 0;
+void on_interrupt(int) { interrupted = 1; }
+void nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        throw std::runtime_error("fcntl failed");
+}
 }
 
-// Destructor
-ChatServer::~ChatServer() {
-    stop();
-}
+ChatServer::ChatServer(int port, size_t workers) : port_(port), workers_(workers) {}
+ChatServer::~ChatServer() { stop(); }
 
-// Start TCP server
 bool ChatServer::start() {
-    if (running) return true;
-
+    if (running_) return true;
     std::signal(SIGPIPE, SIG_IGN);
-
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
-
-    if (server_fd < 0) {
-        perror("Socket creation failed");
-        return false;
+    std::signal(SIGINT, on_interrupt);
+    interrupted = 0;
+    listener_ = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener_ < 0) return false;
+    int yes = 1;
+    setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port_));
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(listener_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+        listen(listener_, 32) < 0) {
+        perror("bind/listen"); stop(); return false;
     }
-
-    int opt = 1;
-
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
-                   &opt, sizeof(opt)) < 0) {
-        perror("setsockopt failed");
-        stop();
-        return false;
-    }
-
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(port);
-
-    if (bind(server_fd,
-             reinterpret_cast<sockaddr*>(&address),
-             sizeof(address)) < 0) {
-        perror("Bind failed");
-        stop();
-        return false;
-    }
-
-    if (listen(server_fd, 20) < 0) {
-        perror("Listen failed");
-        stop();
-        return false;
-    }
-
-    running = true;
-
-    std::cout << "Chat server started on port "
-              << port << std::endl;
-
+    try { nonblocking(listener_); }
+    catch (...) { stop(); return false; }
+    running_ = true;
+    std::cout << "Chat server started on port " << port_ << "\n";
     return true;
 }
 
-// Stop server
 void ChatServer::stop() {
-    running = false;
-
-    if (server_fd >= 0) {
-        close(server_fd);
-        server_fd = -1;
-    }
-
-    std::unique_lock<std::shared_mutex> lock(clients_mutex);
-
-    for (auto& entry : clients) {
-        close(entry.first);
-    }
-
-    clients.clear();
-    input_buffers.clear();
+    running_ = false;
+    if (listener_ >= 0) { close(listener_); listener_ = -1; }
+    std::lock_guard<std::mutex> lock(clients_mutex_);
+    for (auto& [fd, session] : clients_) close(fd);
+    clients_.clear();
 }
 
-// Main I/O multiplexing loop
 void ChatServer::run() {
-    if (!running) {
-        std::cerr << "Server is not running.\n";
-        return;
-    }
-
-    std::cout << "Waiting for client connections...\n";
-
-    while (running) {
-        std::vector<pollfd> fds;
-
-        pollfd listener{};
-        listener.fd = server_fd;
-        listener.events = POLLIN;
-        fds.push_back(listener);
-
+    if (!running_) return;
+    while (running_ && !interrupted) {
+        std::vector<pollfd> fds{{listener_, POLLIN, 0}};
         {
-            std::shared_lock<std::shared_mutex> lock(clients_mutex);
-
-            for (const auto& entry : clients) {
-                pollfd client{};
-                client.fd = entry.first;
-                client.events = POLLIN;
-                fds.push_back(client);
-            }
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            for (const auto& [fd, s] : clients_)
+                fds.push_back({fd, static_cast<short>(POLLIN | (s->output.empty() ? 0 : POLLOUT)), 0});
         }
-
-        int ready = poll(fds.data(), fds.size(), 500);
-
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-
-            perror("poll failed");
-            break;
-        }
-
-        if (ready == 0) continue;
-
-        if (fds[0].revents & POLLIN) {
-            accept_client();
-        }
-
+        int n = poll(fds.data(), fds.size(), 100);
+        if (n < 0) { if (errno == EINTR) continue; perror("poll"); break; }
+        if (n == 0) continue;
+        if (fds[0].revents & POLLIN) accept_clients();
         for (size_t i = 1; i < fds.size(); ++i) {
             int fd = fds[i].fd;
-
-            if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                disconnect_client(fd);
-                continue;
+            short events = fds[i].revents;
+            if (events & (POLLERR | POLLNVAL | POLLHUP)) {
+                disconnect_client(fd); continue;
             }
-
-            if (fds[i].revents & POLLIN) {
-                handle_client_data(fd);
-            }
+            if (events & POLLIN) read_client(fd);
+            if (events & POLLOUT) flush_client(fd);
         }
     }
-
     stop();
 }
 
-// Accept a new client
-void ChatServer::accept_client() {
-    sockaddr_in client_address{};
-    socklen_t length = sizeof(client_address);
-
-    int fd = accept(
-        server_fd,
-        reinterpret_cast<sockaddr*>(&client_address),
-        &length
-    );
-
-    if (fd < 0) {
-        perror("Accept failed");
-        return;
-    }
-
-    int user_id = next_user_id++;
-
-    ClientSession session{};
-    session.socket_fd = fd;
-    session.user_id = user_id;
-    session.username = "User" + std::to_string(user_id);
-    session.current_group = -1;
-
-    {
-        std::unique_lock<std::shared_mutex> lock(clients_mutex);
-        clients[fd] = session;
-        input_buffers[fd] = "";
-    }
-
-    std::cout << session.username
-              << " connected." << std::endl;
-
-    send_to_client(fd,
-        "Welcome " + session.username +
-        "!\nType /help for commands.\n");
-}
-
-// Receive incoming client data
-void ChatServer::handle_client_data(int fd) {
-    char buffer[2048];
-
-    ssize_t bytes = recv(fd, buffer, sizeof(buffer), 0);
-
-    if (bytes == 0) {
-        disconnect_client(fd);
-        return;
-    }
-
-    if (bytes < 0) {
-        if (errno == EINTR || errno == EAGAIN) return;
-
-        disconnect_client(fd);
-        return;
-    }
-
-    std::string& pending = input_buffers[fd];
-    pending.append(buffer, static_cast<size_t>(bytes));
-
-    if (pending.size() > 8192) {
-        send_to_client(fd, "ERROR: Input too large.\n");
-        disconnect_client(fd);
-        return;
-    }
-
-    size_t position;
-
-    while ((position = pending.find('\n')) != std::string::npos) {
-        std::string command = pending.substr(0, position);
-        pending.erase(0, position + 1);
-
-        if (!command.empty() && command.back() == '\r') {
-            command.pop_back();
+void ChatServer::accept_clients() {
+    while (true) {
+        int fd = accept(listener_, nullptr, nullptr);
+        if (fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (errno == EINTR) continue;
+            perror("accept"); return;
         }
-
-        if (command.size() > 1024) {
-            send_to_client(fd, "ERROR: Command too long.\n");
-            continue;
-        }
-
-        if (!command.empty()) {
-    dispatch_command(fd, command);
-        }
-
+        try { nonblocking(fd); }
+        catch (...) { close(fd); continue; }
+        auto s = std::make_shared<ClientSession>();
+        s->fd = fd;
+        s->id = next_user_++;
+        s->output = "Welcome User" + std::to_string(s->id) + "! Type /help.\n";
         {
-            std::shared_lock<std::shared_mutex> lock(clients_mutex);
-            if (clients.find(fd) == clients.end()) return;
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            clients_[fd] = s;
         }
+        std::cout << "User" << s->id << " connected\n";
     }
 }
 
-// Disconnect a client
+void ChatServer::read_client(int fd) {
+    char data[2048];
+    while (true) {
+        ssize_t n = recv(fd, data, sizeof(data), 0);
+        if (n == 0) { disconnect_client(fd); return; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            disconnect_client(fd); return;
+        }
+        std::vector<std::string> lines;
+        bool too_large = false;
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            auto it = clients_.find(fd);
+            if (it == clients_.end()) return;
+            auto& input = it->second->input;
+            input.append(data, static_cast<size_t>(n));
+            if (input.size() > 8192) too_large = true;
+            if (!too_large) {
+                size_t pos;
+                while ((pos = input.find('\n')) != std::string::npos) {
+                    std::string line = input.substr(0, pos);
+                    input.erase(0, pos + 1);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.size() > 1024) { too_large = true; break; }
+                    if (!line.empty()) lines.push_back(std::move(line));
+                }
+            }
+        }
+        if (too_large) { disconnect_client(fd); return; }
+        for (const auto& line : lines) dispatch(fd, line);
+    }
+}
+
+void ChatServer::flush_client(int fd) {
+    bool failed = false;
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        auto it = clients_.find(fd);
+        if (it == clients_.end()) return;
+        auto& output = it->second->output;
+        while (!output.empty()) {
+            ssize_t n = send(fd, output.data(), output.size(), MSG_NOSIGNAL);
+            if (n > 0) output.erase(0, static_cast<size_t>(n));
+            else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            else { failed = true; break; }
+        }
+    }
+    if (failed) disconnect_client(fd);
+}
+
 void ChatServer::disconnect_client(int fd) {
-    int user_id = -1;
-
+    int user = 0;
     {
-        std::unique_lock<std::shared_mutex> lock(clients_mutex);
-
-        auto it = clients.find(fd);
-
-        if (it == clients.end()) return;
-
-        user_id = it->second.user_id;
-
-        clients.erase(it);
-        input_buffers.erase(fd);
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        auto it = clients_.find(fd);
+        if (it == clients_.end()) return;
+        user = it->second->id;
+        clients_.erase(it);
+        close(fd); // only I/O thread closes client sockets
     }
-
     {
-        std::shared_lock<std::shared_mutex> lock(groups_mutex);
-
-        for (auto& entry : groups) {
-            std::unique_lock<std::shared_mutex> group_lock(
-                entry.second->mutex
-            );
-
-            entry.second->members.erase(user_id);
-        }
+        std::unique_lock<std::shared_mutex> lock(groups_mutex_);
+        for (auto& [id, group] : groups_) group.members.erase(user);
     }
-
-    close(fd);
-
-    std::cout << "User" << user_id
-              << " disconnected." << std::endl;
+    std::cout << "User" << user << " disconnected\n";
 }
 
-// Create a chat group
-int ChatServer::create_group(const std::string& name) {
-    if (name.empty()) return -1;
-
-    int id = next_group_id++;
-
-    auto group = std::make_shared<ChatGroup>();
-    group->id = id;
-    group->name = name;
-
+void ChatServer::dispatch(int fd, const std::string& command) {
+    int user;
     {
-        std::unique_lock<std::shared_mutex> lock(groups_mutex);
-        groups[id] = group;
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        auto it = clients_.find(fd);
+        if (it == clients_.end()) return;
+        auto& s = *it->second;
+        if (s.commands.size() >= 100) return;
+        s.commands.push_back(command);
+        if (s.processing) return;
+        s.processing = true;
+        user = s.id;
     }
-
-    std::cout << "Group created: "
-              << name << " (ID " << id << ")\n";
-
-    return id;
-}
-
-// Join a chat group
-bool ChatServer::join_group(int user_id, int group_id) {
-    std::shared_ptr<ChatGroup> group;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(groups_mutex);
-
-        auto it = groups.find(group_id);
-
-        if (it == groups.end()) return false;
-
-        group = it->second;
-    }
-
-    int previous_group = -1;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(clients_mutex);
-
-        bool found = false;
-
-        for (const auto& entry : clients) {
-            if (entry.second.user_id == user_id) {
-                previous_group = entry.second.current_group;
-                found = true;
-                break;
-            }
-        }
-
-        if (!found) return false;
-    }
-
-    if (previous_group >= 0 && previous_group != group_id) {
-        leave_group(user_id, previous_group);
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> lock(group->mutex);
-        group->members.insert(user_id);
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> lock(clients_mutex);
-
-        for (auto& entry : clients) {
-            if (entry.second.user_id == user_id) {
-                entry.second.current_group = group_id;
-                break;
-            }
-        }
-    }
-
-    return true;
-}
-
-// Leave a chat group
-bool ChatServer::leave_group(int user_id, int group_id) {
-    std::shared_ptr<ChatGroup> group;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(groups_mutex);
-
-        auto it = groups.find(group_id);
-
-        if (it == groups.end()) return false;
-
-        group = it->second;
-    }
-
-    bool removed;
-
-    {
-        std::unique_lock<std::shared_mutex> lock(group->mutex);
-        removed = group->members.erase(user_id) > 0;
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> lock(clients_mutex);
-
-        for (auto& entry : clients) {
-            if (entry.second.user_id == user_id &&
-                entry.second.current_group == group_id) {
-                entry.second.current_group = -1;
-                break;
-            }
-        }
-    }
-
-    return removed;
-}
-
-
-void ChatServer::broadcast_message(
-    int user_id,
-    int group_id,
-    const std::string& message
-) {
-    std::shared_ptr<ChatGroup> group;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(groups_mutex);
-
-        auto it = groups.find(group_id);
-
-        if (it == groups.end()) return;
-
-        group = it->second;
-    }
-
-    std::vector<int> members;
-
-    ChatMessage chat_message{
-        user_id, group_id, message, get_timestamp()
-    };
-
-    {
-        std::unique_lock<std::shared_mutex> lock(group->mutex);
-
-        if (group->members.count(user_id) == 0) return;
-
-        group->history.push_back(chat_message);
-
-        if (group->history.size() > MAX_HISTORY) {
-            group->history.pop_front();
-        }
-
-        members.assign(group->members.begin(),
-                       group->members.end());
-    }
-
-    std::string formatted =
-        "[" + chat_message.timestamp + "] User" +
-        std::to_string(user_id) + ": " + message + "\n";
-
-    std::vector<int> recipients;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(clients_mutex);
-
-        for (const auto& entry : clients) {
-            for (int member : members) {
-                if (entry.second.user_id == member) {
-                    recipients.push_back(entry.first);
-                    break;
-                }
-            }
-        }
-    }
-
-    for (int fd : recipients) {
-        send_to_client(fd, formatted);
-    }
-}
-
-// Retrieve recent group messages
-std::vector<ChatMessage> ChatServer::get_history(int group_id) {
-    std::shared_ptr<ChatGroup> group;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(groups_mutex);
-
-        auto it = groups.find(group_id);
-
-        if (it == groups.end()) return {};
-
-        group = it->second;
-    }
-
-    std::shared_lock<std::shared_mutex> lock(group->mutex);
-
-    return std::vector<ChatMessage>(
-        group->history.begin(),
-        group->history.end()
-    );
-}
-
-// Process text-based chat commands
-void ChatServer::process_command(
-    int fd,
-    const std::string& command
-) {
-    int user_id;
-    int current_group;
-
-    {
-        std::shared_lock<std::shared_mutex> lock(clients_mutex);
-
-        auto it = clients.find(fd);
-        if (it == clients.end()) return;
-
-        user_id = it->second.user_id;
-        current_group = it->second.current_group;
-    }
-
-    if (command == "/help") {
-        send_to_client(fd,
-            "Commands:\n"
-            "/create GROUP_NAME\n"
-            "/groups\n"
-            "/join GROUP_ID\n"
-            "/leave\n"
-            "/history\n"
-            "/help\n"
-            "Type normal text to chat.\n"
-        );
-    }
-    else if (command.rfind("/create ", 0) == 0) {
-        std::string name = command.substr(8);
-
-        int id = create_group(name);
-
-        if (id < 0) {
-            send_to_client(fd, "Invalid group name.\n");
-        } else {
-            send_to_client(fd,
-                "Created group ID: " +
-                std::to_string(id) + "\n");
-        }
-    }
-    else if (command == "/groups") {
-        std::string response = "Available groups:\n";
-
-        {
-            std::shared_lock<std::shared_mutex> lock(groups_mutex);
-
-            for (const auto& entry : groups) {
-                response += std::to_string(entry.first) +
-                    " - " + entry.second->name + "\n";
-            }
-        }
-
-        send_to_client(fd, response);
-    }
-    else if (command.rfind("/join ", 0) == 0) {
-        try {
-            size_t used = 0;
-            int id = std::stoi(command.substr(6), &used);
-
-            if (used != command.size() - 6) {
-                throw std::invalid_argument("Invalid group ID");
-            }
-
-            if (join_group(user_id, id)) {
-                send_to_client(fd,
-                    "Joined group " +
-                    std::to_string(id) + "\n");
-
-                auto history = get_history(id);
-
-                for (const auto& msg : history) {
-                    send_to_client(fd,
-                        "[" + msg.timestamp + "] User" +
-                        std::to_string(msg.sender_id) +
-                        ": " + msg.text + "\n");
-                }
-            } else {
-                send_to_client(fd, "Group not found.\n");
-            }
-        }
-        catch (const std::exception&) {
-            send_to_client(fd, "Invalid group ID.\n");
-        }
-    }
-    else if (command == "/leave") {
-        if (current_group < 0) {
-            send_to_client(fd, "Not in a group.\n");
-        }
-        else if (leave_group(user_id, current_group)) {
-            send_to_client(fd, "Left group.\n");
-        }
-    }
-    else if (command == "/history") {
-        if (current_group < 0) {
-            send_to_client(fd, "Join a group first.\n");
-            return;
-        }
-
-        auto history = get_history(current_group);
-
-        for (const auto& msg : history) {
-            send_to_client(fd,
-                "[" + msg.timestamp + "] User" +
-                std::to_string(msg.sender_id) +
-                ": " + msg.text + "\n");
-        }
-
-        if (history.empty()) {
-            send_to_client(fd, "No message history.\n");
-        }
-    }
-    else if (!command.empty() && command[0] == '/') {
-        send_to_client(fd, "Unknown command.\n");
-    }
-    else {
-        if (current_group < 0) {
-            send_to_client(fd,
-                "Join or create a group first.\n");
-        } else {
-            broadcast_message(user_id, current_group, command);
-        }
-    }
-}
-
-// Send data to a client
-void ChatServer::send_to_client(
-    int fd,
-    const std::string& message
-) {
-    size_t sent_total = 0;
-
-    while (sent_total < message.size()) {
-        ssize_t sent = send(
-            fd,
-            message.data() + sent_total,
-            message.size() - sent_total,
-            MSG_NOSIGNAL
-        );
-
-        if (sent < 0 && errno == EINTR) continue;
-
-        if (sent <= 0) return;
-
-        sent_total += static_cast<size_t>(sent);
-    }
-}
-
-// Generate message timestamp
-std::string ChatServer::get_timestamp() {
-    std::time_t now = std::time(nullptr);
-    std::tm time_info{};
-
-    localtime_r(&now, &time_info);
-
-    char buffer[32];
-    std::strftime(
-        buffer,
-        sizeof(buffer),
-        "%H:%M:%S",
-        &time_info
-    );
-
-    return std::string(buffer);
-}
-
-
-
-void ChatServer::dispatch_command(
-    int fd, const std::string& command
-) {
-    int user_id;
-
-    {
-        std::unique_lock<std::shared_mutex> lock(clients_mutex);
-        auto it = clients.find(fd);
-        if (it == clients.end()) return;
-
-        auto& session = it->second;
-
-        if (session.pending_commands.size() >= 100) return;
-
-        session.pending_commands.push_back(command);
-
-        if (session.processing) return;
-
-        session.processing = true;
-        user_id = session.user_id;
-    }
-
-    worker_pool.enqueue([this, fd, user_id]() {
+    workers_.enqueue([this, user]() {
         while (true) {
-            std::string command;
-
+            std::string cmd;
             {
-                std::unique_lock<std::shared_mutex> lock(clients_mutex);
-                auto it = clients.find(fd);
-
-                if (it == clients.end() ||
-                    it->second.user_id != user_id) return;
-
-                auto& session = it->second;
-
-                if (session.pending_commands.empty()) {
-                    session.processing = false;
-                    return;
-                }
-
-                command = std::move(session.pending_commands.front());
-                session.pending_commands.pop_front();
+                std::lock_guard<std::mutex> lock(clients_mutex_);
+                std::shared_ptr<ClientSession> s;
+                for (auto& [fd, candidate] : clients_)
+                    if (candidate->id == user) { s = candidate; break; }
+                if (!s) return;
+                if (s->commands.empty()) { s->processing = false; return; }
+                cmd = std::move(s->commands.front());
+                s->commands.pop_front();
             }
-
-            process_command(fd, command);
+            execute(user, cmd);
         }
     });
+}
+
+void ChatServer::reply(int user, const std::string& message) {
+    constexpr size_t LIMIT = 1024 * 1024;
+    std::lock_guard<std::mutex> lock(clients_mutex_);
+    for (auto& [fd, s] : clients_) {
+        if (s->id != user) continue;
+        if (message.size() <= LIMIT && s->output.size() <= LIMIT - message.size())
+            s->output += message;
+        else shutdown(fd, SHUT_RDWR); // I/O thread handles disconnect
+        return;
+    }
+}
+
+void ChatServer::broadcast(int group_id, const std::string& message) {
+    std::vector<int> recipients;
+    {
+        std::shared_lock<std::shared_mutex> lock(groups_mutex_);
+        auto it = groups_.find(group_id);
+        if (it == groups_.end()) return;
+        recipients.assign(it->second.members.begin(), it->second.members.end());
+    }
+    for (int user : recipients) reply(user, message);
+}
+
+void ChatServer::execute(int user, const std::string& command) {
+    if (command == "/help") {
+        reply(user, "/create NAME | /groups | /join ID | /leave | /history | /help\n");
+        return;
+    }
+    if (command.rfind("/create ", 0) == 0) {
+        std::string name = command.substr(8);
+        if (name.empty()) { reply(user, "Invalid name\n"); return; }
+        int id;
+        {
+            std::unique_lock<std::shared_mutex> lock(groups_mutex_);
+            id = next_group_++;
+            groups_[id].name = name;
+        }
+        reply(user, "Created group ID: " + std::to_string(id) + "\n");
+        return;
+    }
+    if (command == "/groups") {
+        std::string text = "Available groups:\n";
+        {
+            std::shared_lock<std::shared_mutex> lock(groups_mutex_);
+            for (const auto& [id, group] : groups_)
+                text += std::to_string(id) + " - " + group.name + "\n";
+        }
+        reply(user, text);
+        return;
+    }
+    if (command.rfind("/join ", 0) == 0) {
+        int id = -1;
+        try {
+            size_t used = 0;
+            id = std::stoi(command.substr(6), &used);
+            if (used != command.size() - 6) id = -1;
+        } catch (...) {}
+        std::deque<std::string> history;
+        {
+            std::unique_lock<std::shared_mutex> lock(groups_mutex_);
+            auto it = groups_.find(id);
+            if (it == groups_.end()) { reply(user, "Group not found\n"); return; }
+            for (auto& [gid, group] : groups_) group.members.erase(user);
+            it->second.members.insert(user);
+            history = it->second.history;
+        }
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            for (auto& [fd, s] : clients_) if (s->id == user) s->group = id;
+        }
+        reply(user, "Joined group " + std::to_string(id) + "\n");
+        for (const auto& line : history) reply(user, line);
+        return;
+    }
+    if (command == "/leave") {
+        {
+            std::unique_lock<std::shared_mutex> lock(groups_mutex_);
+            for (auto& [id, group] : groups_) group.members.erase(user);
+        }
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            for (auto& [fd, s] : clients_) if (s->id == user) s->group = -1;
+        }
+        reply(user, "Left group\n");
+        return;
+    }
+    int group_id = -1;
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        for (auto& [fd, s] : clients_) if (s->id == user) group_id = s->group;
+    }
+    if (group_id < 0) { reply(user, "Join a group first\n"); return; }
+    if (command == "/history") {
+        std::deque<std::string> history;
+        {
+            std::shared_lock<std::shared_mutex> lock(groups_mutex_);
+            auto it = groups_.find(group_id);
+            if (it != groups_.end() && it->second.members.count(user)) history = it->second.history;
+        }
+        if (history.empty()) reply(user, "No message history\n");
+        for (const auto& line : history) reply(user, line);
+        return;
+    }
+    if (command[0] == '/') { reply(user, "Unknown command\n"); return; }
+    std::string line = "User" + std::to_string(user) + ": " + command + "\n";
+    {
+        std::unique_lock<std::shared_mutex> lock(groups_mutex_);
+        auto it = groups_.find(group_id);
+        if (it == groups_.end() || !it->second.members.count(user)) return;
+        auto& history = it->second.history;
+        history.push_back(line);
+        if (history.size() > 50) history.pop_front();
+    }
+    broadcast(group_id, line);
 }
