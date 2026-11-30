@@ -28,12 +28,21 @@ struct ChatGroup {
     mutable std::shared_mutex mutex;
 };
 
+
 struct ClientSession {
     int socket_fd;
     int user_id;
     std::string username;
     int current_group = -1;
+
+    // Prevent multiple workers from processing
+    // commands for this client simultaneously.
+    bool processing = false;
+
+    // Commands awaiting execution, in arrival order.
+    std::deque<std::string> pending_commands;
 };
+
 
 class ChatServer {
 private:
@@ -91,6 +100,13 @@ private:
         int client_fd,
         const std::string& command
     );
+
+
+    void dispatch_command(
+    int client_fd,
+    const std::string& command
+    );
+
 
     void send_to_client(
         int client_fd,

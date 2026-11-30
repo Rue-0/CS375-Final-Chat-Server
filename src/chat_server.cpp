@@ -233,7 +233,7 @@ void ChatServer::handle_client_data(int fd) {
         }
 
         if (!command.empty()) {
-            process_command(fd, command);
+    dispatch_command(fd, command);
         }
 
         {
@@ -641,4 +641,55 @@ std::string ChatServer::get_timestamp() {
     );
 
     return std::string(buffer);
+}
+
+
+
+void ChatServer::dispatch_command(
+    int fd, const std::string& command
+) {
+    int user_id;
+
+    {
+        std::unique_lock<std::shared_mutex> lock(clients_mutex);
+        auto it = clients.find(fd);
+        if (it == clients.end()) return;
+
+        auto& session = it->second;
+
+        if (session.pending_commands.size() >= 100) return;
+
+        session.pending_commands.push_back(command);
+
+        if (session.processing) return;
+
+        session.processing = true;
+        user_id = session.user_id;
+    }
+
+    worker_pool.enqueue([this, fd, user_id]() {
+        while (true) {
+            std::string command;
+
+            {
+                std::unique_lock<std::shared_mutex> lock(clients_mutex);
+                auto it = clients.find(fd);
+
+                if (it == clients.end() ||
+                    it->second.user_id != user_id) return;
+
+                auto& session = it->second;
+
+                if (session.pending_commands.empty()) {
+                    session.processing = false;
+                    return;
+                }
+
+                command = std::move(session.pending_commands.front());
+                session.pending_commands.pop_front();
+            }
+
+            process_command(fd, command);
+        }
+    });
 }
