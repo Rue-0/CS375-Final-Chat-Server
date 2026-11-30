@@ -27,3 +27,19 @@ add_executable(client
 target_link_libraries(client PRIVATE
     Threads::Threads
 )
+
+
+
+# Multi-Group Chat Server
+add_executable(chat_server
+    src/chat_main.cpp
+    src/chat_server.cpp
+)
+
+target_include_directories(chat_server PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+
+target_link_libraries(chat_server PRIVATE
+    Threads::Threads
+)
